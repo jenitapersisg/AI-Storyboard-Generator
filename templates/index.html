@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Storyboard Generator · Ollama Llama 3.2</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <div class="app-shell">
+        <!-- Mobile Sidebar Backdrop -->
+        <div id="sidebarBackdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+        <!-- Sidebar Navigation -->
+        <aside id="sidebar" class="sidebar" aria-label="Storyboard navigation">
+            <div class="sidebar-header">
+                <div class="brand">
+                    <div class="brand-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <rect x="3" y="3" width="8" height="8" rx="2"></rect>
+                            <rect x="13" y="3" width="8" height="8" rx="2"></rect>
+                            <rect x="3" y="13" width="8" height="8" rx="2"></rect>
+                            <path d="M17 13v8M13 17h8"></path>
+                        </svg>
+                    </div>
+                    <div>
+                        <h1 class="brand-title">StoryboardAI</h1>
+                        <p class="brand-subtitle">Local Ollama · Llama 3.2</p>
+                    </div>
+                </div>
+                <button id="closeSidebarBtn" class="icon-btn mobile-only" type="button" aria-label="Close sidebar">
+                    &times;
+                </button>
+            </div>
+
+            <div class="sidebar-actions">
+                <button id="newStoryboardBtn" class="btn btn-primary btn-full" type="button">
+                    <span class="btn-icon">+</span> New Storyboard
+                </button>
+            </div>
+
+            <div class="sidebar-section-header">
+                <span>Saved Storyboards</span>
+                <span id="savedCountBadge" class="count-badge">0</span>
+            </div>
+
+            <div class="sidebar-search">
+                <input
+                    id="historySearchInput"
+                    type="search"
+                    placeholder="Filter saved projects..."
+                    aria-label="Filter saved storyboards"
+                >
+            </div>
+
+            <nav id="savedStoryboardsList" class="saved-list" aria-label="Saved storyboards history">
+                <div class="empty-history">No saved storyboards yet.</div>
+            </nav>
+
+            <!-- Local Ollama Connection Status -->
+            <div class="sidebar-footer">
+                <div id="ollamaStatusCard" class="status-card status-checking">
+                    <div class="status-row">
+                        <span id="ollamaStatusDot" class="status-dot"></span>
+                        <span id="ollamaStatusLabel" class="status-label">Checking Ollama...</span>
+                        <button id="refreshStatusBtn" class="icon-btn-sm" type="button" title="Refresh Ollama status" aria-label="Refresh Ollama status">
+                            &#x21bb;
+                        </button>
+                    </div>
+                    <p id="ollamaStatusDetail" class="status-detail">Connecting to localhost:11434</p>
+                </div>
+            </div>
+        </aside>
+
+        <!-- Main Workspace -->
+        <main class="main-content">
+            <!-- Top Navigation Bar -->
+            <header class="topbar">
+                <div class="topbar-left">
+                    <button id="openSidebarBtn" class="icon-btn mobile-only" type="button" aria-label="Open sidebar">
+                        &#9776;
+                    </button>
+                    <div>
+                        <h2 id="workspaceTitle" class="workspace-title">Create a Project Storyboard</h2>
+                        <div class="workspace-meta">
+                            <span id="saveStateBadge" class="badge badge-neutral">Draft</span>
+                            <span id="activeDomainBadge" class="badge badge-accent hidden"></span>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="outputActionsToolbar" class="topbar-actions hidden">
+                    <button id="saveStoryboardBtn" class="btn btn-secondary" type="button">
+                        Save Storyboard
+                    </button>
+
+                    <div class="dropdown">
+                        <button id="downloadMenuBtn" class="btn btn-primary" type="button" aria-expanded="false">
+                            Download &#9662;
+                        </button>
+                        <div id="downloadDropdown" class="dropdown-menu hidden" role="menu">
+                            <button class="dropdown-item" type="button" data-format="md">
+                                Markdown (.md)
+                            </button>
+                            <button class="dropdown-item" type="button" data-format="txt">
+                                Plain Text (.txt)
+                            </button>
+                            <button class="dropdown-item" type="button" data-format="json">
+                                JSON Data (.json)
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </header>
+
+            <div class="workspace-body">
+                <!-- Error Banner -->
+                <div id="errorBanner" class="alert alert-error hidden" role="alert">
+                    <div class="alert-content">
+                        <strong>Action Needed</strong>
+                        <p id="errorBannerMessage"></p>
+                    </div>
+                    <button id="dismissErrorBtn" class="icon-btn" type="button" aria-label="Dismiss error">&times;</button>
+                </div>
+
+                <!-- Project Input Form Card -->
+                <section class="panel input-panel">
+                    <div class="panel-header">
+                        <div>
+                            <h3 class="panel-title">Project Brief</h3>
+                            <p class="panel-subtitle">
+                                Describe your idea and requirements. Llama 3.2 will generate an 8-part structured storyboard.
+                            </p>
+                        </div>
+                        <button id="toggleBriefBtn" class="btn btn-ghost btn-sm" type="button">
+                            Collapse
+                        </button>
+                    </div>
+
+                    <form id="storyboardForm" class="storyboard-form">
+                        <div class="form-grid">
+                            <div class="form-group">
+                                <label for="projectTitle">Project Title <span class="required">*</span></label>
+                                <input
+                                    id="projectTitle"
+                                    name="title"
+                                    type="text"
+                                    placeholder="e.g., Smart Campus Study Planner"
+                                    required
+                                >
+                            </div>
+
+                            <div class="form-group">
+                                <label for="projectDomain">Project Domain <span class="required">*</span></label>
+                                <input
+                                    id="projectDomain"
+                                    name="domain"
+                                    type="text"
+                                    list="domainSuggestions"
+                                    placeholder="e.g., EdTech, Healthcare, FinTech"
+                                    required
+                                >
+                                <datalist id="domainSuggestions">
+                                    <option value="Web Application">
+                                    <option value="EdTech">
+                                    <option value="Healthcare">
+                                    <option value="FinTech">
+                                    <option value="E-Commerce">
+                                    <option value="Artificial Intelligence">
+                                    <option value="Productivity SaaS">
+                                    <option value="IoT & Smart Systems">
+                                </datalist>
+                            </div>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="projectDescription">Detailed Description <span class="required">*</span></label>
+                            <textarea
+                                id="projectDescription"
+                                name="description"
+                                rows="3"
+                                placeholder="Explain what your project does, the problem it solves, and the overall vision..."
+                                required
+                            ></textarea>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="projectRequirements">Key Requirements &amp; Constraints <span class="required">*</span></label>
+                            <textarea
+                                id="projectRequirements"
+                                name="requirements"
+                                rows="3"
+                                placeholder="List core features, user roles, technical constraints, or platform goals..."
+                                required
+                            ></textarea>
+                        </div>
+
+                        <div class="form-footer">
+                            <button id="clearFormBtn" class="btn btn-ghost" type="button">
+                                Clear Form
+                            </button>
+                            <button id="generateBtn" class="btn btn-primary btn-lg" type="submit">
+                                <span class="sparkle-icon" aria-hidden="true">&#10024;</span>
+                                <span id="generateBtnText">Generate Storyboard</span>
+                            </button>
+                        </div>
+                    </form>
+                </section>
+
+                <!-- Loading Animation State -->
+                <section id="loadingSection" class="loading-panel hidden" aria-live="polite">
+                    <div class="loading-header">
+                        <div class="spinner" aria-hidden="true"></div>
+                        <div>
+                            <h3>Generating your structured storyboard...</h3>
+                            <p>Llama 3.2 is crafting all 8 sections locally via Ollama. This may take a few moments.</p>
+                        </div>
+                    </div>
+                    <div class="skeleton-grid">
+                        <div class="skeleton-card"></div>
+                        <div class="skeleton-card"></div>
+                        <div class="skeleton-card"></div>
+                        <div class="skeleton-card"></div>
+                    </div>
+                </section>
+
+                <!-- Empty Welcome State (before first generation) -->
+                <section id="emptyStateSection" class="empty-state">
+                    <div class="empty-state-icon" aria-hidden="true">&#9998;</div>
+                    <h3>Ready to turn your idea into a structured storyboard</h3>
+                    <p>
+                        Fill out the project brief above and click <strong>Generate Storyboard</strong>, or select a previously saved storyboard from the sidebar.
+                    </p>
+                </section>
+
+                <!-- Generated Storyboard Cards Grid -->
+                <section id="storyboardOutputSection" class="output-section hidden" aria-label="Generated storyboard">
+                    <div class="output-section-header">
+                        <div>
+                            <h3>Structured Storyboard</h3>
+                            <p class="panel-subtitle">
+                                Edit any card inline or ask Llama 3.2 to regenerate an individual section.
+                            </p>
+                        </div>
+                    </div>
+
+                    <div id="storyboardGrid" class="storyboard-grid">
+                        <!-- Cards are rendered dynamically by script.js using section metadata -->
+                    </div>
+                </section>
+            </div>
+        </main>
+    </div>
+
+    <!-- Toast Notification Container -->
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+    <!-- Pass canonical section metadata cleanly from Flask to JavaScript -->
+    <script>
+        window.STORYBOARD_SECTIONS = {{ sections_meta | tojson }};
+    </script>
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html>
