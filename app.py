@@ -1,19 +1,10 @@
-"""
-Main Flask Backend Application for the AI Storyboard Generator.
-
-Serves the frontend dashboard and provides REST API endpoints for:
-- Checking local Ollama connection & Llama 3.2 availability
-- Generating full structured storyboards via Ollama
-- Regenerating individual storyboard sections
-- Saving, retrieving, updating, deleting, and exporting storyboards in SQLite
-"""
-
-import json
+import io
 import os
-import re
-from typing import Any, Dict, Tuple
+import threading
+import uuid
 
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_file
+from werkzeug.utils import secure_filename
 
 from database.database import (
     delete_storyboard,
@@ -21,276 +12,211 @@ from database.database import (
     get_storyboard_by_id,
     init_db,
     save_storyboard,
+    update_storyboard,
 )
+from services.export_service import export_storyboard
 from services.ollama_service import (
-    SECTION_LABELS,
-    STORYBOARD_SECTIONS,
     OllamaServiceError,
     check_ollama_status,
     generate_storyboard,
-    regenerate_section,
 )
+from services.pdf_service import SUPPORTED_EXTENSIONS, extract_text_from_files
 
 
-def create_app(db_path: str | None = None) -> Flask:
-    """Application factory that configures Flask and initializes SQLite."""
+_GENERATION_JOBS = {}
+_GENERATION_JOBS_LOCK = threading.Lock()
+
+
+class UploadedBytes:
+    def __init__(self, filename, data):
+        self.filename = filename
+        self._stream = io.BytesIO(data)
+
+    def read(self):
+        return self._stream.read()
+
+
+def create_app(db_path=None):
     app = Flask(__name__)
     app.config["DB_PATH"] = db_path
-
-    # Ensure the SQLite database table exists when the app starts
+    # 100 MB total request limit. Text is chunked for Ollama; it is not truncated.
+    app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
     init_db(app.config["DB_PATH"])
 
-    def _validate_project_inputs(payload: Dict[str, Any]) -> Tuple[Dict[str, str], str | None]:
-        """Validate required project fields submitted from the frontend."""
-        title = str(payload.get("title", "")).strip()
-        description = str(payload.get("description", "")).strip()
-        domain = str(payload.get("domain", "")).strip()
-        requirements = str(payload.get("requirements", "")).strip()
+    @app.errorhandler(413)
+    def file_too_large(error):
+        return jsonify({"error": "The uploaded files exceed the 100 MB total upload limit."}), 413
 
-        if not title:
-            return {}, "Please enter a project title."
-        if not domain:
-            return {}, "Please specify the project domain."
-        if not description:
-            return {}, "Please enter a detailed project description."
-        if not requirements:
-            return {}, "Please specify your project requirements."
-
-        return {
-            "title": title,
-            "description": description,
-            "domain": domain,
-            "requirements": requirements,
-        }, None
-
-    def _sanitize_sections(raw_sections: Any) -> Dict[str, str]:
-        """Ensure sections is a clean dictionary keyed by the 8 canonical section keys."""
-        if not isinstance(raw_sections, dict):
-            return {}
-        return {
-            key: str(raw_sections.get(key, "")).strip()
-            for key, _, _ in STORYBOARD_SECTIONS
-        }
-
-    def _slugify(text: str) -> str:
-        """Create a safe filename slug from a project title."""
-        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", text.strip().lower()).strip("_")
-        return slug or "storyboard"
-
-    def _format_markdown(storyboard: Dict[str, Any]) -> str:
-        """Format a storyboard dictionary into a clean Markdown document."""
-        lines = [
-            f"# {storyboard['title']}",
-            "",
-            f"**Domain:** {storyboard['domain']}",
-            "",
-            "## Input Summary",
-            f"**Description:** {storyboard['description']}",
-            "",
-            f"**Requirements:** {storyboard['requirements']}",
-            "",
-            "---",
-            "",
-        ]
-        sections = storyboard.get("sections", {})
-        for key, label, _ in STORYBOARD_SECTIONS:
-            content = sections.get(key, "").strip() or "_No content provided._"
-            lines.append(f"## {label}")
-            lines.append("")
-            lines.append(content)
-            lines.append("")
-        return "\n".join(lines)
-
-    # ------------------------------------------------------------------
-    # Frontend Page Route
-    # ------------------------------------------------------------------
     @app.route("/")
     def index():
-        """Render the main AI Storyboard Generator dashboard."""
-        sections_meta = [
-            {"key": key, "label": label, "guidance": guidance}
-            for key, label, guidance in STORYBOARD_SECTIONS
-        ]
-        return render_template("index.html", sections_meta=sections_meta)
+        return render_template("index.html")
 
-    # ------------------------------------------------------------------
-    # Health & Ollama Status Route
-    # ------------------------------------------------------------------
-    @app.route("/api/health", methods=["GET"])
-    def health_check():
-        """Return Flask status and local Ollama/Llama 3.2 readiness."""
-        ollama_status = check_ollama_status()
-        return jsonify({"status": "ok", "ollama": ollama_status}), 200
+    @app.route("/api/health")
+    def health():
+        return jsonify({"status": "ok", "ollama": check_ollama_status()})
 
-    # ------------------------------------------------------------------
-    # AI Generation Routes (Ollama / Llama 3.2)
-    # ------------------------------------------------------------------
     @app.route("/api/generate", methods=["POST"])
-    def api_generate_storyboard():
-        """Generate a complete 8-section storyboard using local Ollama."""
-        payload = request.get_json(silent=True) or {}
-        cleaned, error = _validate_project_inputs(payload)
-        if error:
-            return jsonify({"error": error}), 400
+    def generate():
+        files = request.files.getlist("files")
+        if not files or not any(file.filename for file in files):
+            return jsonify({"error": "Please upload at least one document."}), 400
 
-        try:
-            sections = generate_storyboard(
-                title=cleaned["title"],
-                description=cleaned["description"],
-                domain=cleaned["domain"],
-                requirements=cleaned["requirements"],
-            )
-        except OllamaServiceError as exc:
-            return jsonify({"error": exc.message}), exc.status_code
+        uploaded_data = []
+        for file in files:
+            if not file.filename:
+                continue
+            filename = file.filename
+            extension = os.path.splitext(filename)[1].lower()
+            if extension not in SUPPORTED_EXTENSIONS:
+                allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+                return jsonify({"error": f"{filename} is not supported. Allowed formats: {allowed}."}), 400
+            data = file.read()
+            if not data:
+                return jsonify({"error": f"{filename} is empty."}), 400
+            uploaded_data.append((filename, data))
 
-        return jsonify(
-            {
-                "storyboard": {
-                    "id": None,
-                    "title": cleaned["title"],
-                    "description": cleaned["description"],
-                    "domain": cleaned["domain"],
-                    "requirements": cleaned["requirements"],
-                    "sections": sections,
-                }
+        job_id = uuid.uuid4().hex
+        with _GENERATION_JOBS_LOCK:
+            # Keep the in-memory job table bounded by dropping old completed jobs.
+            if len(_GENERATION_JOBS) >= 25:
+                for old_id in list(_GENERATION_JOBS):
+                    if _GENERATION_JOBS[old_id].get("status") != "processing":
+                        _GENERATION_JOBS.pop(old_id, None)
+                    if len(_GENERATION_JOBS) < 20:
+                        break
+            _GENERATION_JOBS[job_id] = {
+                "status": "processing",
+                "progress": 0,
+                "message": "Documents received. Preparing text extraction...",
+                "storyboard": None,
+                "error": None,
             }
-        ), 200
 
-    @app.route("/api/regenerate-section", methods=["POST"])
-    def api_regenerate_section():
-        """Regenerate one specific section of the current storyboard via Ollama."""
-        payload = request.get_json(silent=True) or {}
-        cleaned, error = _validate_project_inputs(payload)
-        if error:
-            return jsonify({"error": error}), 400
+        def update_job(**changes):
+            with _GENERATION_JOBS_LOCK:
+                if job_id in _GENERATION_JOBS:
+                    _GENERATION_JOBS[job_id].update(changes)
 
-        section_key = str(payload.get("section_key", "")).strip()
-        if section_key not in SECTION_LABELS:
-            return jsonify({"error": "Invalid storyboard section requested."}), 400
+        def run_generation():
+            try:
+                upload_objects = [UploadedBytes(name, data) for name, data in uploaded_data]
+                source_text, source_names = extract_text_from_files(upload_objects)
+                update_job(progress=3, message="Documents extracted. Analysing the material in sections...")
 
-        current_sections = _sanitize_sections(payload.get("current_sections", {}))
-        instruction = str(payload.get("instruction", "")).strip()
+                def report_progress(completed, total):
+                    percent = 3 + int((completed / max(total, 1)) * 92)
+                    update_job(
+                        progress=percent,
+                        message=f"Analysing source segment {completed} of {total}...",
+                    )
 
-        try:
-            updated_content = regenerate_section(
-                title=cleaned["title"],
-                description=cleaned["description"],
-                domain=cleaned["domain"],
-                requirements=cleaned["requirements"],
-                section_key=section_key,
-                current_sections=current_sections,
-                instruction=instruction,
-            )
-        except OllamaServiceError as exc:
-            return jsonify({"error": exc.message}), exc.status_code
+                storyboard = generate_storyboard(
+                    source_text,
+                    source_names,
+                    progress_callback=report_progress,
+                )
+                storyboard["id"] = None
+                storyboard["source_names"] = source_names
+                update_job(
+                    status="completed",
+                    progress=100,
+                    message="Storyboard generated successfully.",
+                    storyboard=storyboard,
+                )
+            except ValueError as exc:
+                update_job(status="failed", error=str(exc), message="Document processing failed.")
+            except OllamaServiceError as exc:
+                update_job(status="failed", error=exc.message, message="AI generation failed.")
+            except Exception as exc:
+                update_job(status="failed", error=f"Unexpected generation error: {exc}", message="Generation failed.")
 
-        return jsonify(
-            {
-                "section_key": section_key,
-                "label": SECTION_LABELS[section_key],
-                "content": updated_content,
-            }
-        ), 200
+        thread = threading.Thread(target=run_generation, daemon=True)
+        thread.start()
+        return jsonify({"job_id": job_id, "message": "Storyboard generation started."}), 202
 
-    # ------------------------------------------------------------------
-    # SQLite Persistence Routes
-    # ------------------------------------------------------------------
-    @app.route("/api/storyboards", methods=["GET"])
-    def api_list_storyboards():
-        """Retrieve all saved storyboards from SQLite."""
-        storyboards = get_all_storyboards(app.config["DB_PATH"])
-        return jsonify({"storyboards": storyboards}), 200
+    @app.route("/api/generation/<job_id>", methods=["GET"])
+    def generation_status(job_id):
+        with _GENERATION_JOBS_LOCK:
+            job = _GENERATION_JOBS.get(job_id)
+            if not job:
+                return jsonify({"error": "Generation job not found. It may have expired or the server restarted."}), 404
+            return jsonify(dict(job))
 
     @app.route("/api/storyboards", methods=["POST"])
-    def api_create_storyboard():
-        """Save a generated storyboard into SQLite."""
+    def create_storyboard():
         payload = request.get_json(silent=True) or {}
-        cleaned, error = _validate_project_inputs(payload)
-        if error:
-            return jsonify({"error": error}), 400
-
-        sections = _sanitize_sections(payload.get("sections", {}))
-        if not any(sections.values()):
-            return jsonify({"error": "Cannot save an empty storyboard."}), 400
-
-        saved = save_storyboard(
-            title=cleaned["title"],
-            description=cleaned["description"],
-            domain=cleaned["domain"],
-            requirements=cleaned["requirements"],
-            sections=sections,
+        title = str(payload.get("title", "")).strip()
+        content = str(payload.get("content", "")).strip()
+        if not title or not content:
+            return jsonify({"error": "Storyboard title and content are required."}), 400
+        storyboard_id = save_storyboard(
+            title=title,
+            description=payload.get("description", ""),
+            domain=payload.get("domain", ""),
+            requirements=payload.get("requirements", ""),
+            content=content,
+            source_text="",
             db_path=app.config["DB_PATH"],
         )
-        return jsonify({"storyboard": saved}), 201
+        return jsonify({"message": "Storyboard saved successfully.", "id": storyboard_id}), 201
+
+    @app.route("/api/storyboards", methods=["GET"])
+    def list_storyboards():
+        return jsonify({"storyboards": get_all_storyboards(app.config["DB_PATH"])})
 
     @app.route("/api/storyboards/<int:storyboard_id>", methods=["GET"])
-    def api_get_storyboard(storyboard_id: int):
-        """Fetch a single saved storyboard by its ID."""
+    def get_storyboard(storyboard_id):
         storyboard = get_storyboard_by_id(storyboard_id, app.config["DB_PATH"])
         if not storyboard:
             return jsonify({"error": "Storyboard not found."}), 404
-        return jsonify({"storyboard": storyboard}), 200
+        return jsonify({"storyboard": storyboard})
 
     @app.route("/api/storyboards/<int:storyboard_id>", methods=["PUT"])
-    def api_update_storyboard(storyboard_id: int):
-        """Update an existing storyboard after edits or section regenerations."""
+    def edit_storyboard(storyboard_id):
         payload = request.get_json(silent=True) or {}
-        cleaned, error = _validate_project_inputs(payload)
-        if error:
-            return jsonify({"error": error}), 400
-
-        sections = _sanitize_sections(payload.get("sections", {}))
-        if not any(sections.values()):
-            return jsonify({"error": "Storyboard sections cannot be empty."}), 400
-
-        updated = save_storyboard(
-            title=cleaned["title"],
-            description=cleaned["description"],
-            domain=cleaned["domain"],
-            requirements=cleaned["requirements"],
-            sections=sections,
-            storyboard_id=storyboard_id,
+        title = str(payload.get("title", "")).strip()
+        content = str(payload.get("content", "")).strip()
+        if not title or not content:
+            return jsonify({"error": "Storyboard title and content are required."}), 400
+        updated = update_storyboard(
+            storyboard_id,
+            title=title,
+            description=payload.get("description", ""),
+            domain=payload.get("domain", ""),
+            requirements=payload.get("requirements", ""),
+            content=content,
+            source_text="",
             db_path=app.config["DB_PATH"],
         )
         if not updated:
             return jsonify({"error": "Storyboard not found."}), 404
-        return jsonify({"storyboard": updated}), 200
+        return jsonify({"message": "Storyboard updated successfully.", "id": storyboard_id})
 
     @app.route("/api/storyboards/<int:storyboard_id>", methods=["DELETE"])
-    def api_delete_storyboard(storyboard_id: int):
-        """Delete a saved storyboard from SQLite."""
+    def remove_storyboard(storyboard_id):
         deleted = delete_storyboard(storyboard_id, app.config["DB_PATH"])
         if not deleted:
             return jsonify({"error": "Storyboard not found."}), 404
-        return jsonify({"message": "Storyboard deleted."}), 200
+        return jsonify({"message": "Storyboard deleted successfully."})
 
-    @app.route("/api/storyboards/<int:storyboard_id>/download", methods=["GET"])
-    def api_download_storyboard(storyboard_id: int):
-        """Download a saved storyboard as a Markdown (.md) or JSON (.json) file."""
-        storyboard = get_storyboard_by_id(storyboard_id, app.config["DB_PATH"])
-        if not storyboard:
-            return jsonify({"error": "Storyboard not found."}), 404
-
-        export_format = request.args.get("format", "md").lower()
-        filename_base = _slugify(storyboard["title"])
-
-        if export_format == "json":
-            content = json.dumps(storyboard, indent=2, ensure_ascii=False)
-            return Response(
-                content,
-                mimetype="application/json",
-                headers={
-                    "Content-Disposition": f'attachment; filename="{filename_base}_storyboard.json"'
-                },
-            )
-
-        markdown_content = _format_markdown(storyboard)
-        return Response(
-            markdown_content,
-            mimetype="text/markdown; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename_base}_storyboard.md"'
-            },
+    @app.route("/api/download", methods=["POST"])
+    def download():
+        payload = request.get_json(silent=True) or {}
+        title = str(payload.get("title", "Storyboard")).strip() or "Storyboard"
+        content = str(payload.get("content", ""))
+        file_format = str(payload.get("format", "")).lower().lstrip(".")
+        if not content.strip():
+            return jsonify({"error": "There is no storyboard content to download."}), 400
+        try:
+            output, mimetype, extension = export_storyboard(title, content, file_format)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        safe_title = secure_filename(title) or "storyboard"
+        return send_file(
+            output,
+            mimetype=mimetype,
+            as_attachment=True,
+            download_name=f"{safe_title}.{extension}",
         )
 
     return app
@@ -298,8 +224,5 @@ def create_app(db_path: str | None = None) -> Flask:
 
 app = create_app()
 
-
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    debug_mode = os.environ.get("FLASK_DEBUG", "true").lower() == "true"
-    app.run(host="127.0.0.1", port=port, debug=debug_mode)
+    app.run(debug=True, use_reloader=False)

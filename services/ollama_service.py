@@ -1,417 +1,300 @@
-"""
-Ollama Service Module for AI Storyboard Generator.
-
-Connects to the locally running Ollama REST API (default: http://localhost:11434)
-to generate structured project storyboards and regenerate individual sections
-using the Llama 3.2 model.
-"""
+"""Chunked storyboard generation using the local Ollama API."""
 
 import json
-import os
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
-import httpx
+import requests
 
-# Configuration defaults (can be overridden via environment variables if desired)
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2")
 
-# Canonical list of storyboard sections in display order:
-# (json_key, human_readable_title, guidance_for_model)
-STORYBOARD_SECTIONS: List[Tuple[str, str, str]] = [
-    (
-        "project_overview",
-        "Project Overview",
-        "A clear, engaging summary of what the project is, the problem it solves, and its core value proposition.",
-    ),
-    (
-        "objective",
-        "Objective",
-        "Specific, measurable goals and primary objectives the project aims to achieve.",
-    ),
-    (
-        "features",
-        "Features",
-        "Key user-facing and system features presented as clear bullet points.",
-    ),
-    (
-        "target_users",
-        "Target Users",
-        "Primary user personas, stakeholders, and who benefits from this project.",
-    ),
-    (
-        "functional_requirements",
-        "Functional Requirements",
-        "Concrete system capabilities, behaviors, and rules required for the application to work.",
-    ),
-    (
-        "modules",
-        "Modules",
-        "Logical software components/modules and each module's responsibility.",
-    ),
-    (
-        "workflow",
-        "Workflow",
-        "Step-by-step end-to-end user and system journey from input to final output.",
-    ),
-    (
-        "expected_outcome",
-        "Expected Outcome",
-        "Tangible deliverables, impact, and success criteria once the project is completed.",
-    ),
-]
-
-SECTION_LABELS: Dict[str, str] = {key: label for key, label, _ in STORYBOARD_SECTIONS}
+OLLAMA_BASE_URL = "http://localhost:11434"
+OLLAMA_MODEL = "llama3.2"
+CHUNK_CHAR_LIMIT = 7000
+REQUEST_TIMEOUT_SECONDS = 600
 
 
 class OllamaServiceError(Exception):
-    """Custom exception raised when Ollama cannot be reached or fails to generate valid output."""
-
-    def __init__(self, message: str, status_code: int = 502) -> None:
-        super().__init__(message)
+    def __init__(self, message, status_code=500):
         self.message = message
         self.status_code = status_code
+        super().__init__(message)
 
 
-def _normalize_section_value(value: Any) -> str:
-    """
-    Convert any JSON value (string, list, or dictionary) returned by the LLM
-    into clean, human-readable text so it renders and edits neatly in the UI.
-    """
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, list):
-        lines: List[str] = []
-        for item in value:
-            if isinstance(item, dict):
-                parts = [f"{k}: {v}" for k, v in item.items() if v is not None]
-                lines.append(f"- {' | '.join(parts)}")
-            else:
-                text = str(item).strip()
-                if text:
-                    # Avoid double bullets if the model already prefixed with '-' or '*'
-                    if text.startswith(("-", "*", "•")):
-                        lines.append(text)
-                    else:
-                        lines.append(f"- {text}")
-        return "\n".join(lines)
-    if isinstance(value, dict):
-        lines = []
-        for k, v in value.items():
-            formatted_val = _normalize_section_value(v)
-            lines.append(f"- {k}: {formatted_val}")
-        return "\n".join(lines)
-    return str(value).strip()
-
-
-def _extract_json_object(raw_text: str) -> Dict[str, Any]:
-    """
-    Parse a JSON object from Ollama's response text.
-    Handles optional markdown code fences if the model wraps JSON in ```json ... ```.
-    """
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-
+def check_ollama_status():
     try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
+        response = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=5)
+        response.raise_for_status()
+        models = response.json().get("models", [])
+        model_available = any(
+            model.get("name", "").startswith(OLLAMA_MODEL) for model in models
+        )
+        return {
+            "connected": True,
+            "model_available": model_available,
+            "model": OLLAMA_MODEL,
+        }
+    except requests.RequestException:
+        return {"connected": False, "model_available": False, "model": OLLAMA_MODEL}
 
-    # Fallback: locate the outermost JSON object boundaries if extra prose leaked in
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
+
+def split_text_into_chunks(text: str, max_chars: int = CHUNK_CHAR_LIMIT) -> list[str]:
+    """Split text into manageable chunks without dropping or reordering characters."""
+    if not text:
+        return []
+    chunks = []
+    start = 0
+    text_length = len(text)
+    while start < text_length:
+        end = min(start + max_chars, text_length)
+        if end < text_length:
+            # Prefer a paragraph/line boundary, but never create a tiny chunk.
+            boundary = text.rfind("\n", start + max_chars // 2, end)
+            if boundary > start:
+                end = boundary + 1
+        chunks.append(text[start:end])
+        start = end
+    return chunks
+
+
+def _call_ollama_json(prompt: str, system_prompt: str) -> dict[str, Any]:
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        response = requests.post(
+            f"{OLLAMA_BASE_URL}/api/chat",
+            json={
+                "model": OLLAMA_MODEL,
+                "messages": messages,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 3500},
+            },
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        message = response.json().get("message", {}).get("content", "")
+        if not message:
+            raise OllamaServiceError("Ollama returned an empty response.", 502)
         try:
-            parsed = json.loads(cleaned[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-
-    raise OllamaServiceError(
-        "Llama 3.2 returned a response that could not be parsed as a structured storyboard JSON. Please try generating again.",
-        status_code=502,
-    )
-
-
-def _call_ollama_chat(
-    messages: List[Dict[str, str]],
-    expect_json: bool = False,
-    base_url: str = OLLAMA_BASE_URL,
-    model: str = OLLAMA_MODEL,
-    timeout_seconds: float = 120.0,
-) -> str:
-    """
-    Send a chat completion request to Ollama's local REST API (/api/chat)
-    and return the assistant message content.
-    """
-    endpoint = f"{base_url}/api/chat"
-    payload: Dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "stream": False,
-        "options": {
-            "temperature": 0.4,
-        },
-    }
-    if expect_json:
-        payload["format"] = "json"
-
-    try:
-        with httpx.Client(timeout=timeout_seconds) as client:
-            response = client.post(endpoint, json=payload)
-            response.raise_for_status()
-            data = response.json()
-    except httpx.ConnectError as exc:
+            parsed = json.loads(message)
+        except json.JSONDecodeError as exc:
+            raise OllamaServiceError(
+                "Ollama returned an invalid structured response. Please try generating again.", 502
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise OllamaServiceError("Ollama returned an unexpected response format.", 502)
+        return parsed
+    except requests.Timeout as exc:
         raise OllamaServiceError(
-            f"Could not connect to local Ollama at {base_url}. Make sure Ollama is running (e.g., run 'ollama serve' in your terminal).",
-            status_code=503,
+            "Ollama took too long to process one document section. Try again or use fewer/lower-size files.",
+            504,
         ) from exc
-    except httpx.TimeoutException as exc:
-        raise OllamaServiceError(
-            "Ollama took too long to respond while generating content. Please try again or shorten the prompt.",
-            status_code=504,
-        ) from exc
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
+    except requests.HTTPError as exc:
         detail = ""
         try:
             detail = exc.response.json().get("error", "")
-        except ValueError:
-            detail = exc.response.text[:200]
-
-        if status == 404 or "not found" in detail.lower():
-            raise OllamaServiceError(
-                f"Model '{model}' was not found in Ollama. Run 'ollama pull {model}' in your terminal first.",
-                status_code=503,
-            ) from exc
+        except Exception:
+            detail = exc.response.text[:250] if exc.response is not None else ""
         raise OllamaServiceError(
-            f"Ollama returned an HTTP {status} error: {detail or 'Unknown error'}.",
-            status_code=502,
+            f"Ollama returned an HTTP error: {detail or str(exc)}", 502
         ) from exc
-    except httpx.HTTPError as exc:
-        raise OllamaServiceError(
-            f"Unexpected network error communicating with Ollama: {exc}",
-            status_code=502,
-        ) from exc
-    except ValueError as exc:
-        raise OllamaServiceError(
-            "Received invalid JSON payload from Ollama API.",
-            status_code=502,
-        ) from exc
-
-    content = data.get("message", {}).get("content", "")
-    if not content or not isinstance(content, str):
-        raise OllamaServiceError(
-            "Ollama returned an empty response. Please try again.",
-            status_code=502,
-        )
-    return content
+    except requests.RequestException as exc:
+        raise OllamaServiceError(f"Could not communicate with Ollama: {exc}", 503) from exc
 
 
-def check_ollama_status(
-    base_url: str = OLLAMA_BASE_URL,
-    model: str = OLLAMA_MODEL,
-) -> Dict[str, Any]:
-    """
-    Check whether the local Ollama server is reachable and whether the configured
-    Llama 3.2 model is pulled locally.
-    """
-    endpoint = f"{base_url}/api/tags"
-    try:
-        with httpx.Client(timeout=1.5) as client:
-            response = client.get(endpoint)
-            response.raise_for_status()
-            payload = response.json()
-    except httpx.ConnectError:
-        return {
-            "connected": False,
-            "model": model,
-            "model_available": False,
-            "models": [],
-            "message": f"Ollama is not reachable at {base_url}. Start Ollama with 'ollama serve'.",
-        }
-    except httpx.HTTPError as exc:
-        return {
-            "connected": False,
-            "model": model,
-            "model_available": False,
-            "models": [],
-            "message": f"Unable to reach Ollama: {exc}",
-        }
-    except ValueError:
-        return {
-            "connected": False,
-            "model": model,
-            "model_available": False,
-            "models": [],
-            "message": "Ollama responded with unexpected data.",
-        }
-
-    available_models = [
-        item.get("name", "")
-        for item in payload.get("models", [])
-        if item.get("name")
-    ]
-    model_available = any(
-        name == model or name.startswith(f"{model}:")
-        for name in available_models
-    )
-
-    if model_available:
-        message = f"Connected to Ollama · {model} ready"
-    else:
-        message = f"Ollama is running, but '{model}' is not pulled yet. Run 'ollama pull {model}'."
-
+def _normalize_question(question: dict[str, Any]) -> dict[str, Any] | None:
+    prompt = str(question.get("question", "")).strip()
+    options = question.get("options", [])
+    answer = str(question.get("correct_answer", "")).strip().upper()
+    explanation = str(question.get("explanation", "")).strip()
+    if not prompt or not isinstance(options, list) or len(options) != 4:
+        return None
+    if answer not in {"A", "B", "C", "D"}:
+        return None
+    normalized_options = [str(option).strip() for option in options]
+    if any(not option for option in normalized_options) or not explanation:
+        return None
     return {
-        "connected": True,
-        "model": model,
-        "model_available": model_available,
-        "models": available_models,
-        "message": message,
+        "question": prompt,
+        "options": normalized_options,
+        "correct_answer": answer,
+        "explanation": explanation,
     }
 
 
-def generate_storyboard(
-    title: str,
-    description: str,
-    domain: str,
-    requirements: str,
-    base_url: str = OLLAMA_BASE_URL,
-    model: str = OLLAMA_MODEL,
-) -> Dict[str, str]:
-    """
-    Generate a complete 8-section structured project storyboard using Ollama (Llama 3.2).
+def _process_chunk(chunk: str, chunk_number: int, total_chunks: int) -> dict[str, Any]:
+    system_prompt = """You are an expert instructional designer. Convert source material into accurate, learner-friendly eLearning storyboard content. Use only facts supported by the supplied source chunk. Never invent missing facts. Preserve all important definitions, concepts, steps, examples, conditions, and distinctions. Do not repeat content from other chunks because you cannot see them."""
+    prompt = f"""Process source segment {chunk_number} of {total_chunks}.
 
-    Returns a dictionary keyed by the 8 canonical section keys.
-    """
-    section_instructions = "\n".join(
-        f'- "{key}" ({label}): {guidance}'
-        for key, label, guidance in STORYBOARD_SECTIONS
-    )
+Return ONLY a valid JSON object with this exact structure:
+{{
+  "topic": "short overall topic name",
+  "summary": "summary of the important information in this segment, maximum 80 words",
+  "screens": [
+    {{"title": "meaningful screen heading", "content": "Markdown content for this screen"}}
+  ],
+  "questions": [
+    {{"question": "complete MCQ question", "options": ["A) ...", "B) ...", "C) ...", "D) ..."], "correct_answer": "A", "explanation": "brief explanation supported by the source"}}
+  ]
+}}
 
-    system_prompt = (
-        "You are an expert software architect and product strategist. "
-        "Your job is to produce clear, practical, well-structured project storyboards. "
-        "Always respond with a single valid JSON object containing exactly the requested keys. "
-        "For list-oriented sections (features, target_users, functional_requirements, modules, workflow), "
-        "you may use concise bullet points or numbered steps separated by newlines inside each string value."
-    )
+Rules:
+- Create as many educational screens as this segment needs to cover its important information. Usually 1 to 4, but do not omit concepts to meet a screen limit.
+- Each screen should focus on one main concept or a closely related group of concepts.
+- Use subheadings, definitions, examples, numbered steps, and bullet points where useful.
+- Keep the content detailed enough to preserve important information; do not over-compress it.
+- Do NOT create Introduction, Objectives, Summary, or CYU screens here.
+- Create 1 or 2 complete multiple-choice questions from this segment.
+- Every question must have exactly four options, exactly one correct answer labelled A, B, C, or D, and an explanation.
+- Questions must test actual material in the source, not general knowledge.
+- Do not use placeholders or refer to missing source material.
 
-    user_prompt = (
-        "Create a comprehensive, structured project storyboard for the following project:\n\n"
-        f"Project Title: {title}\n"
-        f"Project Domain: {domain}\n"
-        f"Project Description: {description}\n"
-        f"Requirements & Constraints: {requirements}\n\n"
-        "Return a JSON object with these exact 8 keys:\n"
-        f"{section_instructions}\n\n"
-        "Ensure every section is specific to this project (never generic placeholder text) "
-        "and clearly written for developers and stakeholders."
-    )
+SOURCE MATERIAL:
+{chunk}
+"""
+    data = _call_ollama_json(prompt, system_prompt)
+    screens = data.get("screens")
+    if not isinstance(screens, list) or not screens:
+        raise OllamaServiceError(
+            f"Ollama did not create any educational screens for source segment {chunk_number}.", 502
+        )
+    clean_screens = []
+    for screen in screens:
+        if isinstance(screen, dict):
+            title = str(screen.get("title", "")).strip()
+            content = str(screen.get("content", "")).strip()
+            if title and content:
+                clean_screens.append({"title": title, "content": content})
+    if not clean_screens:
+        raise OllamaServiceError(
+            f"Ollama returned empty screen content for source segment {chunk_number}.", 502
+        )
 
-    raw_response = _call_ollama_chat(
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        expect_json=True,
-        base_url=base_url,
-        model=model,
-    )
+    questions = []
+    raw_questions = data.get("questions", [])
+    if isinstance(raw_questions, list):
+        for item in raw_questions:
+            if isinstance(item, dict):
+                normalized = _normalize_question(item)
+                if normalized:
+                    questions.append(normalized)
+    if not questions:
+        raise OllamaServiceError(
+            f"Ollama did not return a complete CYU question for source segment {chunk_number}. Please retry.",
+            502,
+        )
 
-    parsed = _extract_json_object(raw_response)
-
-    # Normalize all 8 expected sections and ensure no expected key is missing
-    structured_sections: Dict[str, str] = {}
-    for key, label, _ in STORYBOARD_SECTIONS:
-        # Support exact key or occasional title-cased key returned by smaller models
-        raw_val = parsed.get(key)
-        if raw_val is None:
-            raw_val = parsed.get(label)
-        if raw_val is None:
-            raw_val = parsed.get(label.lower())
-
-        normalized = _normalize_section_value(raw_val)
-        if not normalized:
-            raise OllamaServiceError(
-                f"Llama 3.2 omitted the '{label}' section. Please try generating again.",
-                status_code=502,
-            )
-        structured_sections[key] = normalized
-
-    return structured_sections
+    return {
+        "topic": str(data.get("topic", "Learning Topic")).strip() or "Learning Topic",
+        "summary": str(data.get("summary", "")).strip(),
+        "screens": clean_screens,
+        "questions": questions,
+    }
 
 
-def regenerate_section(
-    title: str,
-    description: str,
-    domain: str,
-    requirements: str,
-    section_key: str,
-    current_sections: Dict[str, str],
-    instruction: str = "",
-    base_url: str = OLLAMA_BASE_URL,
-    model: str = OLLAMA_MODEL,
-) -> str:
-    """
-    Regenerate a single section of an existing storyboard while keeping it consistent
-    with the project details and the remaining storyboard sections.
-    """
-    if section_key not in SECTION_LABELS:
-        raise OllamaServiceError(f"Invalid section key: '{section_key}'.", status_code=400)
+def _unique_titles(screens: list[dict[str, str]]) -> list[str]:
+    seen = set()
+    titles = []
+    for screen in screens:
+        title = re.sub(r"\s+", " ", screen["title"]).strip()
+        if title.lower() not in seen:
+            seen.add(title.lower())
+            titles.append(title)
+    return titles
 
-    target_label = SECTION_LABELS[section_key]
-    target_guidance = next(
-        guidance for key, _, guidance in STORYBOARD_SECTIONS if key == section_key
-    )
 
-    context_lines = []
-    for key, label, _ in STORYBOARD_SECTIONS:
-        if key != section_key and current_sections.get(key):
-            context_lines.append(f"### {label}\n{current_sections[key]}")
-    existing_context = "\n\n".join(context_lines)
+def generate_storyboard(source_text: str, source_names: list[str] | None = None, progress_callback=None) -> dict[str, str]:
+    """Generate a variable-length storyboard from every chunk of source text."""
+    if not source_text or not source_text.strip():
+        raise ValueError("No readable document content was provided.")
 
-    refinement_note = (
-        f"\nUser's specific refinement request for this section: {instruction}\n"
-        if instruction.strip()
-        else "\nProvide a fresh, improved, and more detailed version of this section.\n"
-    )
+    chunks = split_text_into_chunks(source_text)
+    if not chunks:
+        raise ValueError("No readable document content was provided.")
 
-    system_prompt = (
-        "You are an expert software architect refining one section of a project storyboard. "
-        "Return ONLY the updated content for the requested section as clean plain text or markdown bullets. "
-        "Do NOT wrap your answer in JSON or repeat the section title header."
-    )
+    generated_segments = []
+    for index, chunk in enumerate(chunks, start=1):
+        generated_segments.append(_process_chunk(chunk, index, len(chunks)))
+        if progress_callback:
+            progress_callback(index, len(chunks))
 
-    user_prompt = (
-        f"Project Title: {title}\n"
-        f"Project Domain: {domain}\n"
-        f"Project Description: {description}\n"
-        f"Requirements & Constraints: {requirements}\n\n"
-        f"Other Storyboard Sections for Context:\n{existing_context}\n\n"
-        f"Target Section to Regenerate: {target_label}\n"
-        f"Section Purpose: {target_guidance}\n"
-        f"Current Content:\n{current_sections.get(section_key, '')}\n"
-        f"{refinement_note}"
-        "Write the new content for this section only:"
-    )
+    topic = generated_segments[0]["topic"]
+    content_screens = [screen for segment in generated_segments for screen in segment["screens"]]
+    questions = [question for segment in generated_segments for question in segment["questions"]]
+    summaries = [segment["summary"] for segment in generated_segments if segment["summary"]]
 
-    regenerated = _call_ollama_chat(
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        expect_json=False,
-        base_url=base_url,
-        model=model,
-    )
+    source_count = len(source_names or [])
+    source_label = f"{source_count} uploaded document(s)" if source_count else "the uploaded learning material"
+    all_titles = _unique_titles(content_screens)
 
-    return regenerated.strip()
+    lines = [
+        f"# {topic} — eLearning Storyboard",
+        "",
+        "## Screen 1: Introduction",
+        "",
+        "**Type:** INTRODUCTION",
+        "",
+        f"This storyboard introduces **{topic}**, using information extracted from {source_label}. It follows the supplied learning material and expands the number of educational screens according to the amount of source content so that key concepts can be covered in detail.",
+        "",
+        "## Screen 2: Learning Objectives",
+        "",
+        "**Type:** OBJECTIVES",
+        "",
+        "By the end of this lesson, learners should be able to:",
+        "",
+    ]
+    objective_titles = all_titles[:12]
+    for title in objective_titles:
+        lines.append(f"- Explain and apply the key ideas related to **{title}**.")
+    if not objective_titles:
+        lines.append("- Explain the main concepts presented in the learning material.")
+
+    screen_number = 3
+    for screen in content_screens:
+        lines.extend([
+            "",
+            f"## Screen {screen_number}: {screen['title']}",
+            "",
+            "**Type:** SCREEN",
+            "",
+            screen["content"],
+        ])
+        screen_number += 1
+
+    # Summary is placed before the CYU screens so that all CYUs are at the very end.
+    lines.extend(["", f"## Screen {screen_number}: Summary", "", "**Type:** SUMMARY", ""])
+    lines.append("Key points covered in the uploaded material:")
+    lines.append("")
+    for summary in summaries:
+        lines.append(f"- {summary}")
+    screen_number += 1
+
+    for index, question in enumerate(questions, start=1):
+        lines.extend([
+            "",
+            f"## Screen {screen_number}: Check Your Understanding {index}",
+            "",
+            "**Type:** CYU",
+            "",
+            f"**Question:** {question['question']}",
+            "",
+        ])
+        lines.extend(question["options"])
+        lines.extend([
+            "",
+            f"**Correct Answer:** {question['correct_answer']}",
+            "",
+            f"**Explanation:** {question['explanation']}",
+        ])
+        screen_number += 1
+
+    content = "\n".join(lines).strip() + "\n"
+    return {
+        "title": f"{topic} — eLearning Storyboard",
+        "description": f"Generated from {source_count or 1} uploaded source document(s), processed in {len(chunks)} content segment(s).",
+        "domain": topic,
+        "requirements": "Variable-length storyboard; all extracted source text is processed in chunks. CYU questions are grouped at the end.",
+        "content": content,
+    }

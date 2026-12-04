@@ -1,822 +1,344 @@
-/**
- * Frontend Controller for AI Storyboard Generator.
- *
- * Manages:
- * - Checking local Ollama connection status
- * - Submitting project inputs to Flask (/api/generate)
- * - Rendering the 8 structured storyboard cards
- * - Inline section editing and single-section AI regeneration
- * - Saving, loading, filtering, and deleting storyboards in SQLite
- * - Downloading storyboards as Markdown (.md), Plain Text (.txt), or JSON (.json)
- */
+const fileInput = document.getElementById("files");
+const fileList = document.getElementById("fileList");
+const generateBtn = document.getElementById("generateBtn");
+const saveBtn = document.getElementById("saveBtn");
+const downloadBtn = document.getElementById("downloadBtn");
+const loadSavedBtn = document.getElementById("loadSavedBtn");
+const generationStatus = document.getElementById("generationStatus");
+const output = document.getElementById("storyboardOutput");
+const savedStoryboards = document.getElementById("savedStoryboards");
+const downloadDialog = document.getElementById("downloadDialog");
+const downloadForm = document.getElementById("downloadForm");
+const downloadFormat = document.getElementById("downloadFormat");
+const cancelDownloadBtn = document.getElementById("cancelDownloadBtn");
+const confirmDownloadBtn = document.getElementById("confirmDownloadBtn");
 
-(function () {
-    "use strict";
+const allowedExtensions = [".pdf", ".docx", ".txt", ".md"];
+let currentStoryboard = null;
+let isGenerating = false;
 
-    const SECTIONS_META = Array.isArray(window.STORYBOARD_SECTIONS)
-        ? window.STORYBOARD_SECTIONS
-        : [];
+function escapeHTML(text) {
+    return String(text).replace(/[&<>"']/g, character => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
+    })[character]);
+}
 
-    // Central application state
-    const state = {
-        currentStoryboard: null, // { id, title, description, domain, requirements, sections }
-        savedStoryboards: [],
-        hasUnsavedChanges: false,
-        isGenerating: false,
-        regeneratingKey: null,
-        editingKey: null,
+function renderInlineMarkdown(text) {
+    let html = escapeHTML(text);
+    html = html.replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>");
+    html = html.replace(/\*(.*?)\*/g, "<em>$1</em>");
+    html = html.replace(/`(.*?)`/g, "<code>$1</code>");
+    return html;
+}
+
+function renderMarkdown(markdown) {
+    const lines = String(markdown || "").split("\n");
+    let html = '<div class="markdown-content">';
+    let listType = null;
+
+    function closeList() {
+        if (listType) {
+            html += `</${listType}>`;
+            listType = null;
+        }
+    }
+
+    for (const rawLine of lines) {
+        const line = rawLine.trimEnd();
+        if (!line.trim()) {
+            closeList();
+            continue;
+        }
+        if (/^---\s*$/.test(line)) {
+            closeList(); html += "<hr>"; continue;
+        }
+        if (/^### /.test(line)) {
+            closeList(); html += `<h3>${renderInlineMarkdown(line.slice(4))}</h3>`; continue;
+        }
+        if (/^## /.test(line)) {
+            closeList(); html += `<h2>${renderInlineMarkdown(line.slice(3))}</h2>`; continue;
+        }
+        if (/^# /.test(line)) {
+            closeList(); html += `<h1>${renderInlineMarkdown(line.slice(2))}</h1>`; continue;
+        }
+        if (/^> /.test(line)) {
+            closeList(); html += `<blockquote>${renderInlineMarkdown(line.slice(2))}</blockquote>`; continue;
+        }
+        const ordered = line.match(/^\s*\d+\.\s+(.*)$/);
+        const unordered = line.match(/^\s*[-*]\s+(.*)$/);
+        if (ordered || unordered) {
+            const type = ordered ? "ol" : "ul";
+            if (listType !== type) { closeList(); html += `<${type}>`; listType = type; }
+            html += `<li>${renderInlineMarkdown((ordered || unordered)[1])}</li>`;
+            continue;
+        }
+        closeList();
+        html += `<p>${renderInlineMarkdown(line)}</p>`;
+    }
+    closeList();
+    html += "</div>";
+    return html;
+}
+
+function displayStoryboard(storyboard) {
+    currentStoryboard = storyboard;
+    output.innerHTML = renderMarkdown(storyboard.content || "");
+    saveBtn.disabled = false;
+    downloadBtn.disabled = false;
+    saveBtn.textContent = storyboard.id ? "Update Saved Storyboard" : "Save Storyboard";
+}
+
+function updateFileList() {
+    fileList.innerHTML = "";
+    const files = Array.from(fileInput.files || []);
+    if (!files.length) return;
+    files.forEach(file => {
+        const item = document.createElement("li");
+        const size = file.size >= 1024 * 1024
+            ? `${(file.size / (1024 * 1024)).toFixed(2)} MB`
+            : `${(file.size / 1024).toFixed(1)} KB`;
+        item.textContent = `${file.name} (${size})`;
+        fileList.appendChild(item);
+    });
+}
+
+fileInput.addEventListener("change", updateFileList);
+
+generateBtn.addEventListener("click", async () => {
+    const files = Array.from(fileInput.files || []);
+    generationStatus.textContent = "";
+    if (!files.length) {
+        generationStatus.textContent = "Please select at least one document.";
+        return;
+    }
+    const invalidFile = files.find(file => !allowedExtensions.some(ext => file.name.toLowerCase().endsWith(ext)));
+    if (invalidFile) {
+        generationStatus.textContent = `Unsupported file: ${invalidFile.name}. Use PDF, DOCX, TXT, or MD.`;
+        return;
+    }
+    const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+    if (totalSize > 100 * 1024 * 1024) {
+        generationStatus.textContent = "The combined file size exceeds 100 MB.";
+        return;
+    }
+
+    const formData = new FormData();
+    files.forEach(file => formData.append("files", file));
+    isGenerating = true;
+    generateBtn.disabled = true;
+    generateBtn.textContent = "Generating...";
+    saveBtn.disabled = true;
+    downloadBtn.disabled = true;
+    generationStatus.textContent = "Reading every document and generating the storyboard in content segments. Larger files may take longer; please keep this page open.";
+
+    try {
+        const startResponse = await fetch("/api/generate", { method: "POST", body: formData });
+        const startData = await startResponse.json().catch(() => ({}));
+        if (!startResponse.ok) throw new Error(startData.error || `Generation could not start (${startResponse.status}).`);
+
+        const jobId = startData.job_id;
+        if (!jobId) throw new Error("The server did not return a generation job ID.");
+
+        let jobData;
+        while (true) {
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            const statusResponse = await fetch(`/api/generation/${jobId}`);
+            jobData = await statusResponse.json().catch(() => ({}));
+            if (!statusResponse.ok) throw new Error(jobData.error || "Could not check generation progress.");
+            generationStatus.textContent = `${jobData.message || "Generating..."} ${jobData.progress ?? 0}%`;
+            if (jobData.status === "completed") break;
+            if (jobData.status === "failed") throw new Error(jobData.error || "Storyboard generation failed.");
+        }
+
+        displayStoryboard(jobData.storyboard);
+        const count = (jobData.storyboard.source_names || []).length;
+        generationStatus.textContent = `Storyboard generated from ${count} document(s). It contains variable-length learning screens, a summary, and CYU screens at the end. Save it to keep it in Previous Storyboards.`;
+    } catch (error) {
+        generationStatus.textContent = error.message;
+    } finally {
+        isGenerating = false;
+        generateBtn.disabled = false;
+        generateBtn.textContent = "Generate Storyboard";
+    }
+});
+
+saveBtn.addEventListener("click", async () => {
+    if (!currentStoryboard || isGenerating) return;
+    saveBtn.disabled = true;
+    const isUpdate = Boolean(currentStoryboard.id);
+    saveBtn.textContent = isUpdate ? "Updating..." : "Saving...";
+    const payload = {
+        title: currentStoryboard.title,
+        description: currentStoryboard.description || "",
+        domain: currentStoryboard.domain || "",
+        requirements: currentStoryboard.requirements || "",
+        content: currentStoryboard.content || ""
     };
-
-    // DOM Elements
-    const dom = {
-        sidebar: document.getElementById("sidebar"),
-        sidebarBackdrop: document.getElementById("sidebarBackdrop"),
-        openSidebarBtn: document.getElementById("openSidebarBtn"),
-        closeSidebarBtn: document.getElementById("closeSidebarBtn"),
-        newStoryboardBtn: document.getElementById("newStoryboardBtn"),
-        historySearchInput: document.getElementById("historySearchInput"),
-        savedStoryboardsList: document.getElementById("savedStoryboardsList"),
-        savedCountBadge: document.getElementById("savedCountBadge"),
-
-        ollamaStatusCard: document.getElementById("ollamaStatusCard"),
-        ollamaStatusLabel: document.getElementById("ollamaStatusLabel"),
-        ollamaStatusDetail: document.getElementById("ollamaStatusDetail"),
-        refreshStatusBtn: document.getElementById("refreshStatusBtn"),
-
-        workspaceTitle: document.getElementById("workspaceTitle"),
-        saveStateBadge: document.getElementById("saveStateBadge"),
-        activeDomainBadge: document.getElementById("activeDomainBadge"),
-        outputActionsToolbar: document.getElementById("outputActionsToolbar"),
-        saveStoryboardBtn: document.getElementById("saveStoryboardBtn"),
-        downloadMenuBtn: document.getElementById("downloadMenuBtn"),
-        downloadDropdown: document.getElementById("downloadDropdown"),
-
-        errorBanner: document.getElementById("errorBanner"),
-        errorBannerMessage: document.getElementById("errorBannerMessage"),
-        dismissErrorBtn: document.getElementById("dismissErrorBtn"),
-
-        toggleBriefBtn: document.getElementById("toggleBriefBtn"),
-        storyboardForm: document.getElementById("storyboardForm"),
-        projectTitle: document.getElementById("projectTitle"),
-        projectDomain: document.getElementById("projectDomain"),
-        projectDescription: document.getElementById("projectDescription"),
-        projectRequirements: document.getElementById("projectRequirements"),
-        clearFormBtn: document.getElementById("clearFormBtn"),
-        generateBtn: document.getElementById("generateBtn"),
-        generateBtnText: document.getElementById("generateBtnText"),
-
-        loadingSection: document.getElementById("loadingSection"),
-        emptyStateSection: document.getElementById("emptyStateSection"),
-        storyboardOutputSection: document.getElementById("storyboardOutputSection"),
-        storyboardGrid: document.getElementById("storyboardGrid"),
-        toastContainer: document.getElementById("toastContainer"),
-    };
-
-    // =========================================================================
-    // Helper Utilities
-    // =========================================================================
-
-    function escapeHtml(text) {
-        const div = document.createElement("div");
-        div.textContent = text ?? "";
-        return div.innerHTML;
-    }
-
-    function showToast(message, type = "success") {
-        const toast = document.createElement("div");
-        toast.className = `toast toast-${type}`;
-        toast.textContent = message;
-        dom.toastContainer.appendChild(toast);
-        setTimeout(() => {
-            toast.remove();
-        }, 3500);
-    }
-
-    function showError(message) {
-        dom.errorBannerMessage.textContent = message;
-        dom.errorBanner.classList.remove("hidden");
-    }
-
-    function hideError() {
-        dom.errorBanner.classList.add("hidden");
-        dom.errorBannerMessage.textContent = "";
-    }
-
-    async function fetchJson(url, options = {}) {
+    try {
+        const url = isUpdate ? `/api/storyboards/${currentStoryboard.id}` : "/api/storyboards";
         const response = await fetch(url, {
+            method: isUpdate ? "PUT" : "POST",
             headers: { "Content-Type": "application/json" },
-            ...options,
+            body: JSON.stringify(payload)
         });
         const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "Could not save storyboard.");
+        currentStoryboard.id = data.id || currentStoryboard.id;
+        generationStatus.textContent = isUpdate ? "Storyboard updated successfully." : "Storyboard saved successfully.";
+        saveBtn.textContent = "Update Saved Storyboard";
+        await loadSavedStoryboards();
+    } catch (error) {
+        generationStatus.textContent = error.message;
+        saveBtn.textContent = isUpdate ? "Update Saved Storyboard" : "Save Storyboard";
+    } finally {
+        saveBtn.disabled = false;
+    }
+});
+
+downloadBtn.addEventListener("click", () => {
+    if (!currentStoryboard) return;
+    if (typeof downloadDialog.showModal === "function") downloadDialog.showModal();
+    else generationStatus.textContent = "Your browser does not support the download format dialog.";
+});
+
+cancelDownloadBtn.addEventListener("click", () => downloadDialog.close());
+
+downloadForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!currentStoryboard) return;
+    confirmDownloadBtn.disabled = true;
+    confirmDownloadBtn.textContent = "Preparing...";
+    try {
+        const response = await fetch("/api/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                title: currentStoryboard.title || "Storyboard",
+                content: currentStoryboard.content || "",
+                format: downloadFormat.value
+            })
+        });
         if (!response.ok) {
-            throw new Error(data.error || `Request failed with status ${response.status}`);
+            const errorData = await response.json().catch(() => ({}));
+            throw new Error(errorData.error || "Could not create the download file.");
         }
-        return data;
-    }
-
-    /**
-     * Format plain text / simple markdown bullets into safe, structured HTML
-     * (paragraphs, unordered lists, and ordered lists).
-     */
-    function formatSectionContent(rawText) {
-        const lines = String(rawText || "").split(/\r?\n/);
-        const htmlParts = [];
-        let listType = null; // "ul" or "ol"
-
-        const closeList = () => {
-            if (listType) {
-                htmlParts.push(`</${listType}>`);
-                listType = null;
-            }
-        };
-
-        for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line) {
-                closeList();
-                continue;
-            }
-
-            const bulletMatch = line.match(/^[-*•]\s+(.*)$/);
-            const numberMatch = line.match(/^\d+[.)]\s+(.*)$/);
-
-            if (bulletMatch) {
-                if (listType !== "ul") {
-                    closeList();
-                    listType = "ul";
-                    htmlParts.push("<ul>");
-                }
-                htmlParts.push(`<li>${formatInlineBold(bulletMatch[1])}</li>`);
-            } else if (numberMatch) {
-                if (listType !== "ol") {
-                    closeList();
-                    listType = "ol";
-                    htmlParts.push("<ol>");
-                }
-                htmlParts.push(`<li>${formatInlineBold(numberMatch[1])}</li>`);
-            } else {
-                closeList();
-                htmlParts.push(`<p>${formatInlineBold(line)}</p>`);
-            }
-        }
-
-        closeList();
-        return htmlParts.join("") || "<p><em>No content yet.</em></p>";
-    }
-
-    function formatInlineBold(text) {
-        // Escape HTML first, then safely allow **bold** markers
-        const escaped = escapeHtml(text);
-        return escaped.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-    }
-
-    // =========================================================================
-    // Mobile Sidebar Drawer Controls
-    // =========================================================================
-
-    function setSidebarOpen(isOpen) {
-        dom.sidebar.classList.toggle("open", isOpen);
-        dom.sidebarBackdrop.classList.toggle("open", isOpen);
-    }
-
-    // =========================================================================
-    // Ollama Status Check
-    // =========================================================================
-
-    async function refreshOllamaStatus() {
-        dom.ollamaStatusCard.className = "status-card status-checking";
-        dom.ollamaStatusLabel.textContent = "Checking Ollama...";
-        dom.ollamaStatusDetail.textContent = "Verifying local API connection";
-
-        try {
-            const data = await fetchJson("/api/health");
-            const ollama = data.ollama || {};
-
-            if (ollama.connected && ollama.model_available) {
-                dom.ollamaStatusCard.className = "status-card status-online";
-                dom.ollamaStatusLabel.textContent = `Ollama Ready (${ollama.model})`;
-                dom.ollamaStatusDetail.textContent = "Local AI engine connected";
-            } else if (ollama.connected) {
-                dom.ollamaStatusCard.className = "status-card status-warning";
-                dom.ollamaStatusLabel.textContent = "Model Not Found";
-                dom.ollamaStatusDetail.textContent = ollama.message;
-            } else {
-                dom.ollamaStatusCard.className = "status-card status-offline";
-                dom.ollamaStatusLabel.textContent = "Ollama Offline";
-                dom.ollamaStatusDetail.textContent = ollama.message;
-            }
-        } catch (err) {
-            dom.ollamaStatusCard.className = "status-card status-offline";
-            dom.ollamaStatusLabel.textContent = "Backend Unreachable";
-            dom.ollamaStatusDetail.textContent = err.message;
-        }
-    }
-
-    // =========================================================================
-    // Sidebar Saved Storyboards Management
-    // =========================================================================
-
-    async function loadSavedStoryboards() {
-        try {
-            const data = await fetchJson("/api/storyboards");
-            state.savedStoryboards = data.storyboards || [];
-            renderSavedStoryboards();
-        } catch (err) {
-            showToast(`Failed to load saved storyboards: ${err.message}`, "error");
-        }
-    }
-
-    function renderSavedStoryboards() {
-        const query = dom.historySearchInput.value.trim().toLowerCase();
-        const filtered = state.savedStoryboards.filter((item) => {
-            if (!query) return true;
-            return (
-                item.title.toLowerCase().includes(query) ||
-                item.domain.toLowerCase().includes(query)
-            );
-        });
-
-        dom.savedCountBadge.textContent = String(state.savedStoryboards.length);
-        dom.savedStoryboardsList.innerHTML = "";
-
-        if (filtered.length === 0) {
-            const empty = document.createElement("div");
-            empty.className = "empty-history";
-            empty.textContent = state.savedStoryboards.length === 0
-                ? "No saved storyboards yet."
-                : "No matching storyboards found.";
-            dom.savedStoryboardsList.appendChild(empty);
-            return;
-        }
-
-        const activeId = state.currentStoryboard ? state.currentStoryboard.id : null;
-
-        for (const item of filtered) {
-            const row = document.createElement("div");
-            row.className = `saved-item${item.id === activeId ? " active" : ""}`;
-            row.setAttribute("role", "button");
-            row.setAttribute("tabindex", "0");
-
-            const shortDate = item.updated_at ? item.updated_at.slice(0, 10) : "";
-            row.innerHTML = `
-                <div class="saved-item-info">
-                    <div class="saved-item-title">${escapeHtml(item.title)}</div>
-                    <div class="saved-item-meta">
-                        <span class="saved-item-domain">${escapeHtml(item.domain)}</span>
-                        <span>${escapeHtml(shortDate)}</span>
-                    </div>
-                </div>
-                <button class="saved-item-delete" type="button" title="Delete storyboard" aria-label="Delete ${escapeHtml(item.title)}">&times;</button>
-            `;
-
-            row.addEventListener("click", (event) => {
-                if (event.target.closest(".saved-item-delete")) return;
-                openSavedStoryboard(item.id);
-                setSidebarOpen(false);
-            });
-
-            row.addEventListener("keydown", (event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    openSavedStoryboard(item.id);
-                    setSidebarOpen(false);
-                }
-            });
-
-            const deleteBtn = row.querySelector(".saved-item-delete");
-            deleteBtn.addEventListener("click", (event) => {
-                event.stopPropagation();
-                handleDeleteStoryboard(item.id, item.title);
-            });
-
-            dom.savedStoryboardsList.appendChild(row);
-        }
-    }
-
-    async function openSavedStoryboard(id) {
-        hideError();
-        try {
-            const data = await fetchJson(`/api/storyboards/${id}`);
-            state.currentStoryboard = data.storyboard;
-            state.hasUnsavedChanges = false;
-            state.editingKey = null;
-
-            populateFormFromStoryboard(state.currentStoryboard);
-            renderWorkspace();
-            renderSavedStoryboards();
-        } catch (err) {
-            showError(err.message);
-        }
-    }
-
-    async function handleDeleteStoryboard(id, title) {
-        const confirmed = window.confirm(`Delete saved storyboard "${title}"?`);
-        if (!confirmed) return;
-
-        try {
-            await fetchJson(`/api/storyboards/${id}`, { method: "DELETE" });
-            if (state.currentStoryboard && state.currentStoryboard.id === id) {
-                state.currentStoryboard.id = null;
-                state.hasUnsavedChanges = true;
-            }
-            await loadSavedStoryboards();
-            renderWorkspace();
-            showToast("Storyboard deleted.");
-        } catch (err) {
-            showToast(err.message, "error");
-        }
-    }
-
-    // =========================================================================
-    // Workspace Rendering & State Sync
-    // =========================================================================
-
-    function populateFormFromStoryboard(sb) {
-        dom.projectTitle.value = sb.title || "";
-        dom.projectDomain.value = sb.domain || "";
-        dom.projectDescription.value = sb.description || "";
-        dom.projectRequirements.value = sb.requirements || "";
-    }
-
-    function readFormInputs() {
-        return {
-            title: dom.projectTitle.value.trim(),
-            domain: dom.projectDomain.value.trim(),
-            description: dom.projectDescription.value.trim(),
-            requirements: dom.projectRequirements.value.trim(),
-        };
-    }
-
-    function updateTopbar() {
-        const sb = state.currentStoryboard;
-
-        if (!sb) {
-            dom.workspaceTitle.textContent = "Create a Project Storyboard";
-            dom.saveStateBadge.className = "badge badge-neutral";
-            dom.saveStateBadge.textContent = "Draft";
-            dom.activeDomainBadge.classList.add("hidden");
-            dom.outputActionsToolbar.classList.add("hidden");
-            return;
-        }
-
-        dom.workspaceTitle.textContent = sb.title;
-        dom.activeDomainBadge.textContent = sb.domain;
-        dom.activeDomainBadge.classList.remove("hidden");
-        dom.outputActionsToolbar.classList.remove("hidden");
-
-        if (sb.id && !state.hasUnsavedChanges) {
-            dom.saveStateBadge.className = "badge badge-success";
-            dom.saveStateBadge.textContent = "Saved";
-            dom.saveStoryboardBtn.textContent = "Saved";
-        } else if (sb.id && state.hasUnsavedChanges) {
-            dom.saveStateBadge.className = "badge badge-warning";
-            dom.saveStateBadge.textContent = "Unsaved Changes";
-            dom.saveStoryboardBtn.textContent = "Update Storyboard";
-        } else {
-            dom.saveStateBadge.className = "badge badge-warning";
-            dom.saveStateBadge.textContent = "Not Saved Yet";
-            dom.saveStoryboardBtn.textContent = "Save Storyboard";
-        }
-    }
-
-    function renderWorkspace() {
-        updateTopbar();
-
-        if (state.isGenerating) {
-            dom.loadingSection.classList.remove("hidden");
-            dom.emptyStateSection.classList.add("hidden");
-            dom.storyboardOutputSection.classList.add("hidden");
-            return;
-        }
-
-        dom.loadingSection.classList.add("hidden");
-
-        if (!state.currentStoryboard) {
-            dom.emptyStateSection.classList.remove("hidden");
-            dom.storyboardOutputSection.classList.add("hidden");
-            return;
-        }
-
-        dom.emptyStateSection.classList.add("hidden");
-        dom.storyboardOutputSection.classList.remove("hidden");
-        renderStoryboardCards();
-    }
-
-    function renderStoryboardCards() {
-        const sb = state.currentStoryboard;
-        dom.storyboardGrid.innerHTML = "";
-
-        SECTIONS_META.forEach((section, index) => {
-            const key = section.key;
-            const content = (sb.sections && sb.sections[key]) || "";
-            const isEditing = state.editingKey === key;
-            const isRegenerating = state.regeneratingKey === key;
-
-            const card = document.createElement("article");
-            card.className = "storyboard-card";
-            card.dataset.sectionKey = key;
-
-            card.innerHTML = `
-                <div class="card-header">
-                    <div class="card-title-group">
-                        <span class="card-index">${index + 1}</span>
-                        <h4 class="card-title">${escapeHtml(section.label)}</h4>
-                    </div>
-                    <div class="card-actions">
-                        <button class="card-action-btn edit-btn" type="button" ${isRegenerating ? "disabled" : ""}>
-                            ${isEditing ? "Editing..." : "Edit"}
-                        </button>
-                        <button class="card-action-btn regen-toggle-btn" type="button" ${isRegenerating ? "disabled" : ""}>
-                            Regenerate
-                        </button>
-                    </div>
-                </div>
-                <div class="regen-bar hidden">
-                    <input
-                        class="regen-instruction-input"
-                        type="text"
-                        placeholder="Optional instruction (e.g., make it concise, add security details)..."
-                    >
-                    <div class="regen-bar-actions">
-                        <button class="btn btn-ghost btn-sm regen-cancel-btn" type="button">Cancel</button>
-                        <button class="btn btn-primary btn-sm regen-confirm-btn" type="button">Regenerate Section</button>
-                    </div>
-                </div>
-            `;
-
-            if (isEditing) {
-                const editorDiv = document.createElement("div");
-                editorDiv.className = "card-editor";
-                editorDiv.innerHTML = `
-                    <textarea class="card-editor-textarea" aria-label="Edit ${escapeHtml(section.label)}"></textarea>
-                    <div class="card-editor-actions">
-                        <button class="btn btn-ghost btn-sm cancel-edit-btn" type="button">Cancel</button>
-                        <button class="btn btn-primary btn-sm save-edit-btn" type="button">Apply Edit</button>
-                    </div>
-                `;
-                const textarea = editorDiv.querySelector(".card-editor-textarea");
-                textarea.value = content;
-
-                editorDiv.querySelector(".cancel-edit-btn").addEventListener("click", () => {
-                    state.editingKey = null;
-                    renderStoryboardCards();
-                });
-
-                editorDiv.querySelector(".save-edit-btn").addEventListener("click", () => {
-                    const updatedText = textarea.value.trim();
-                    if (!updatedText) {
-                        showToast("Section content cannot be empty.", "error");
-                        return;
-                    }
-                    state.currentStoryboard.sections[key] = updatedText;
-                    state.hasUnsavedChanges = true;
-                    state.editingKey = null;
-                    updateTopbar();
-                    renderStoryboardCards();
-                    showToast(`${section.label} updated.`);
-                });
-
-                card.appendChild(editorDiv);
-            } else {
-                const bodyDiv = document.createElement("div");
-                bodyDiv.className = "card-body";
-                bodyDiv.innerHTML = formatSectionContent(content);
-                card.appendChild(bodyDiv);
-            }
-
-            // Loading overlay when regenerating a single card
-            if (isRegenerating) {
-                const overlay = document.createElement("div");
-                overlay.className = "card-loading-overlay";
-                overlay.innerHTML = `
-                    <span class="spinner-sm" aria-hidden="true"></span>
-                    <span>Regenerating ${escapeHtml(section.label)}...</span>
-                `;
-                card.appendChild(overlay);
-            }
-
-            // Wire Edit button
-            card.querySelector(".edit-btn").addEventListener("click", () => {
-                state.editingKey = isEditing ? null : key;
-                renderStoryboardCards();
-            });
-
-            // Wire Regenerate bar toggle and actions
-            const regenBar = card.querySelector(".regen-bar");
-            const regenInput = card.querySelector(".regen-instruction-input");
-
-            card.querySelector(".regen-toggle-btn").addEventListener("click", () => {
-                regenBar.classList.toggle("hidden");
-                if (!regenBar.classList.contains("hidden")) {
-                    regenInput.focus();
-                }
-            });
-
-            card.querySelector(".regen-cancel-btn").addEventListener("click", () => {
-                regenBar.classList.add("hidden");
-            });
-
-            card.querySelector(".regen-confirm-btn").addEventListener("click", () => {
-                handleRegenerateSection(key, regenInput.value.trim());
-            });
-
-            dom.storyboardGrid.appendChild(card);
-        });
-    }
-
-    // =========================================================================
-    // AI Storyboard Generation & Section Regeneration
-    // =========================================================================
-
-    async function handleGenerateSubmit(event) {
-        event.preventDefault();
-        hideError();
-
-        const inputs = readFormInputs();
-        if (!inputs.title || !inputs.domain || !inputs.description || !inputs.requirements) {
-            showError("Please fill in all four project brief fields before generating.");
-            return;
-        }
-
-        state.isGenerating = true;
-        state.editingKey = null;
-        dom.generateBtn.disabled = true;
-        dom.generateBtnText.textContent = "Generating...";
-        renderWorkspace();
-
-        try {
-            const data = await fetchJson("/api/generate", {
-                method: "POST",
-                body: JSON.stringify(inputs),
-            });
-
-            state.currentStoryboard = data.storyboard;
-            state.hasUnsavedChanges = true;
-            showToast("Storyboard generated successfully!");
-        } catch (err) {
-            showError(err.message);
-        } finally {
-            state.isGenerating = false;
-            dom.generateBtn.disabled = false;
-            dom.generateBtnText.textContent = "Generate Storyboard";
-            renderWorkspace();
-        }
-    }
-
-    async function handleRegenerateSection(sectionKey, instruction) {
-        if (!state.currentStoryboard || state.regeneratingKey) return;
-        hideError();
-
-        // Sync latest form edits if the user tweaked title/description/etc.
-        const formInputs = readFormInputs();
-        const payload = {
-            title: formInputs.title || state.currentStoryboard.title,
-            domain: formInputs.domain || state.currentStoryboard.domain,
-            description: formInputs.description || state.currentStoryboard.description,
-            requirements: formInputs.requirements || state.currentStoryboard.requirements,
-            section_key: sectionKey,
-            current_sections: state.currentStoryboard.sections,
-            instruction: instruction || "",
-        };
-
-        state.regeneratingKey = sectionKey;
-        renderStoryboardCards();
-
-        try {
-            const data = await fetchJson("/api/regenerate-section", {
-                method: "POST",
-                body: JSON.stringify(payload),
-            });
-
-            state.currentStoryboard.sections[sectionKey] = data.content;
-            state.hasUnsavedChanges = true;
-            updateTopbar();
-            showToast(`${data.label} regenerated!`);
-        } catch (err) {
-            showError(err.message);
-        } finally {
-            state.regeneratingKey = null;
-            renderStoryboardCards();
-        }
-    }
-
-    // =========================================================================
-    // Save & Download Storyboards
-    // =========================================================================
-
-    async function handleSaveStoryboard() {
-        if (!state.currentStoryboard) return;
-        hideError();
-
-        const formInputs = readFormInputs();
-        const payload = {
-            title: formInputs.title || state.currentStoryboard.title,
-            domain: formInputs.domain || state.currentStoryboard.domain,
-            description: formInputs.description || state.currentStoryboard.description,
-            requirements: formInputs.requirements || state.currentStoryboard.requirements,
-            sections: state.currentStoryboard.sections,
-        };
-
-        dom.saveStoryboardBtn.disabled = true;
-        try {
-            let data;
-            if (state.currentStoryboard.id) {
-                data = await fetchJson(`/api/storyboards/${state.currentStoryboard.id}`, {
-                    method: "PUT",
-                    body: JSON.stringify(payload),
-                });
-                showToast("Storyboard updated in SQLite!");
-            } else {
-                data = await fetchJson("/api/storyboards", {
-                    method: "POST",
-                    body: JSON.stringify(payload),
-                });
-                showToast("Storyboard saved to SQLite!");
-            }
-
-            state.currentStoryboard = data.storyboard;
-            state.hasUnsavedChanges = false;
-            updateTopbar();
-            await loadSavedStoryboards();
-        } catch (err) {
-            showError(err.message);
-        } finally {
-            dom.saveStoryboardBtn.disabled = false;
-        }
-    }
-
-    function buildDownloadContent(format) {
-        const sb = state.currentStoryboard;
-        if (!sb) return { content: "", mime: "text/plain", ext: "txt" };
-
-        if (format === "json") {
-            return {
-                content: JSON.stringify(sb, null, 2),
-                mime: "application/json;charset=utf-8",
-                ext: "json",
-            };
-        }
-
-        if (format === "txt") {
-            const lines = [
-                sb.title.toUpperCase(),
-                "=".repeat(sb.title.length),
-                `Domain: ${sb.domain}`,
-                "",
-                `Description:\n${sb.description}`,
-                "",
-                `Requirements:\n${sb.requirements}`,
-                "",
-            ];
-            for (const sec of SECTIONS_META) {
-                lines.push(`${sec.label.toUpperCase()}`);
-                lines.push("-".repeat(sec.label.length));
-                lines.push((sb.sections && sb.sections[sec.key]) || "N/A");
-                lines.push("");
-            }
-            return {
-                content: lines.join("\n"),
-                mime: "text/plain;charset=utf-8",
-                ext: "txt",
-            };
-        }
-
-        // Default: Markdown (.md)
-        const mdLines = [
-            `# ${sb.title}`,
-            "",
-            `**Domain:** ${sb.domain}`,
-            "",
-            "## Project Brief",
-            `**Description:** ${sb.description}`,
-            "",
-            `**Requirements:** ${sb.requirements}`,
-            "",
-            "---",
-            "",
-        ];
-        for (const sec of SECTIONS_META) {
-            mdLines.push(`## ${sec.label}`);
-            mdLines.push("");
-            mdLines.push((sb.sections && sb.sections[sec.key]) || "_No content provided._");
-            mdLines.push("");
-        }
-        return {
-            content: mdLines.join("\n"),
-            mime: "text/markdown;charset=utf-8",
-            ext: "md",
-        };
-    }
-
-    function handleDownload(format) {
-        if (!state.currentStoryboard) return;
-        const { content, mime, ext } = buildDownloadContent(format);
-        const slug = (state.currentStoryboard.title || "storyboard")
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, "_")
-            .replace(/^_+|_+$/g, "") || "storyboard";
-
-        const blob = new Blob([content], { type: mime });
+        const blob = await response.blob();
+        const extension = downloadFormat.value;
+        const safeTitle = (currentStoryboard.title || "storyboard").replace(/[\\/:*?"<>|]/g, "_");
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
         link.href = url;
-        link.download = `${slug}_storyboard.${ext}`;
+        link.download = `${safeTitle}.${extension}`;
         document.body.appendChild(link);
         link.click();
         link.remove();
         URL.revokeObjectURL(url);
-
-        dom.downloadDropdown.classList.add("hidden");
-        showToast(`Downloaded ${slug}_storyboard.${ext}`);
+        downloadDialog.close();
+        generationStatus.textContent = `Storyboard downloaded as ${extension.toUpperCase()}.`;
+    } catch (error) {
+        generationStatus.textContent = error.message;
+    } finally {
+        confirmDownloadBtn.disabled = false;
+        confirmDownloadBtn.textContent = "Download File";
     }
+});
 
-    function resetWorkspace() {
-        hideError();
-        state.currentStoryboard = null;
-        state.hasUnsavedChanges = false;
-        state.editingKey = null;
-        state.regeneratingKey = null;
-        dom.storyboardForm.reset();
-        dom.storyboardForm.classList.remove("hidden");
-        dom.toggleBriefBtn.textContent = "Collapse";
-        renderWorkspace();
-        renderSavedStoryboards();
+async function loadSavedStoryboards() {
+    savedStoryboards.innerHTML = '<p class="muted">Loading saved storyboards...</p>';
+    try {
+        const response = await fetch("/api/storyboards");
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not load saved storyboards.");
+        const storyboards = data.storyboards || [];
+        savedStoryboards.innerHTML = "";
+        if (!storyboards.length) {
+            savedStoryboards.innerHTML = '<p class="muted">No saved storyboards yet.</p>';
+            return;
+        }
+        storyboards.forEach(storyboard => {
+            const item = document.createElement("article");
+            item.className = "saved-item";
+            const details = document.createElement("div");
+            details.className = "saved-details";
+            const title = document.createElement("h3");
+            title.textContent = storyboard.title;
+            const date = document.createElement("p");
+            date.className = "muted saved-date";
+            date.textContent = storyboard.updated_at ? `Last updated: ${new Date(storyboard.updated_at).toLocaleString()}` : "Saved storyboard";
+            details.append(title, date);
+
+            const actions = document.createElement("div");
+            actions.className = "saved-actions";
+            const viewButton = document.createElement("button");
+            viewButton.type = "button";
+            viewButton.textContent = "View";
+            viewButton.addEventListener("click", () => viewSavedStoryboard(storyboard.id));
+            const deleteButton = document.createElement("button");
+            deleteButton.type = "button";
+            deleteButton.textContent = "Delete";
+            deleteButton.className = "delete-button";
+            deleteButton.addEventListener("click", () => removeSavedStoryboard(storyboard.id, storyboard.title));
+            actions.append(viewButton, deleteButton);
+            item.append(details, actions);
+            savedStoryboards.appendChild(item);
+        });
+    } catch (error) {
+        savedStoryboards.textContent = error.message;
     }
+}
 
-    // =========================================================================
-    // Event Bindings & Initialization
-    // =========================================================================
-
-    function bindEvents() {
-        dom.openSidebarBtn.addEventListener("click", () => setSidebarOpen(true));
-        dom.closeSidebarBtn.addEventListener("click", () => setSidebarOpen(false));
-        dom.sidebarBackdrop.addEventListener("click", () => setSidebarOpen(false));
-
-        dom.newStoryboardBtn.addEventListener("click", () => {
-            resetWorkspace();
-            setSidebarOpen(false);
-            dom.projectTitle.focus();
-        });
-
-        dom.clearFormBtn.addEventListener("click", () => {
-            dom.storyboardForm.reset();
-            hideError();
-        });
-
-        dom.toggleBriefBtn.addEventListener("click", () => {
-            const collapsed = dom.storyboardForm.classList.toggle("hidden");
-            dom.toggleBriefBtn.textContent = collapsed ? "Expand" : "Collapse";
-        });
-
-        dom.historySearchInput.addEventListener("input", renderSavedStoryboards);
-        dom.refreshStatusBtn.addEventListener("click", refreshOllamaStatus);
-        dom.dismissErrorBtn.addEventListener("click", hideError);
-
-        dom.storyboardForm.addEventListener("submit", handleGenerateSubmit);
-        dom.saveStoryboardBtn.addEventListener("click", handleSaveStoryboard);
-
-        // Track changes if user edits project brief after generating/loading
-        [
-            dom.projectTitle,
-            dom.projectDomain,
-            dom.projectDescription,
-            dom.projectRequirements,
-        ].forEach((inputEl) => {
-            inputEl.addEventListener("input", () => {
-                if (state.currentStoryboard) {
-                    state.hasUnsavedChanges = true;
-                    updateTopbar();
-                }
-            });
-        });
-
-        // Download dropdown toggle
-        dom.downloadMenuBtn.addEventListener("click", (event) => {
-            event.stopPropagation();
-            const isHidden = dom.downloadDropdown.classList.toggle("hidden");
-            dom.downloadMenuBtn.setAttribute("aria-expanded", String(!isHidden));
-        });
-
-        dom.downloadDropdown.querySelectorAll(".dropdown-item").forEach((btn) => {
-            btn.addEventListener("click", () => {
-                handleDownload(btn.dataset.format);
-            });
-        });
-
-        document.addEventListener("click", (event) => {
-            if (!event.target.closest(".dropdown")) {
-                dom.downloadDropdown.classList.add("hidden");
-                dom.downloadMenuBtn.setAttribute("aria-expanded", "false");
-            }
-        });
+async function viewSavedStoryboard(id) {
+    try {
+        const response = await fetch(`/api/storyboards/${id}`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not open storyboard.");
+        displayStoryboard(data.storyboard);
+        generationStatus.textContent = "Saved storyboard loaded. You can download it or update its saved record.";
+        output.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (error) {
+        generationStatus.textContent = error.message;
     }
+}
 
-    function init() {
-        bindEvents();
-        refreshOllamaStatus();
-        loadSavedStoryboards();
-        renderWorkspace();
+async function removeSavedStoryboard(id, title) {
+    if (!window.confirm(`Delete “${title}”? This cannot be undone.`)) return;
+    try {
+        const response = await fetch(`/api/storyboards/${id}`, { method: "DELETE" });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "Could not delete storyboard.");
+        if (currentStoryboard && currentStoryboard.id === id) {
+            currentStoryboard = null;
+            output.innerHTML = '<div class="empty-state"><h3>No storyboard selected.</h3><p>Generate a new storyboard or view another saved one.</p></div>';
+            saveBtn.disabled = true;
+            downloadBtn.disabled = true;
+            saveBtn.textContent = "Save Storyboard";
+        }
+        generationStatus.textContent = "Storyboard deleted.";
+        await loadSavedStoryboards();
+    } catch (error) {
+        generationStatus.textContent = error.message;
     }
+}
 
-    document.addEventListener("DOMContentLoaded", init);
-})();
+loadSavedBtn.addEventListener("click", loadSavedStoryboards);
+
+async function checkServerStatus() {
+    try {
+        const response = await fetch("/api/health");
+        const data = await response.json();
+        if (data.ollama.connected && data.ollama.model_available) {
+            generationStatus.textContent = `Ollama is connected and ${data.ollama.model} is ready.`;
+        } else if (data.ollama.connected) {
+            generationStatus.textContent = `Ollama is running, but ${data.ollama.model} is not installed. Run: ollama pull ${data.ollama.model}`;
+        } else {
+            generationStatus.textContent = "Ollama is not connected. Start Ollama before generating a storyboard.";
+        }
+    } catch {
+        generationStatus.textContent = "Could not connect to the application server.";
+    }
+}
+
+saveBtn.disabled = true;
+downloadBtn.disabled = true;
+loadSavedStoryboards();
+checkServerStatus();
